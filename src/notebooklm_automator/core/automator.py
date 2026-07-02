@@ -66,11 +66,33 @@ class NotebookLMAutomator:
             )
 
             context = self.browser.contexts[0]
-            self.page = context.new_page()
+            if context.pages:
+                self.page = context.pages[0]
+            else:
+                self.page = context.new_page()
             self.page.set_viewport_size({"width": 1280, "height": 800})
 
-            logger.info(f"Navigating to {self.notebook_url}...")
-            self.page.goto(self.notebook_url, timeout=10000)
+            current_url = self.page.url or ""
+            if self.notebook_url not in current_url:
+                # Chromium in Docker may fail cold navigation to NotebookLM.
+                logger.info("Warming up browser session...")
+                try:
+                    self.page.goto(
+                        "https://www.google.com",
+                        timeout=60000,
+                        wait_until="domcontentloaded",
+                    )
+                except PlaywrightError:
+                    logger.warning("Warmup navigation failed, continuing...")
+
+                logger.info(f"Navigating to {self.notebook_url}...")
+                self.page.goto(
+                    self.notebook_url,
+                    timeout=120000,
+                    wait_until="domcontentloaded",
+                )
+            else:
+                logger.info("Reusing existing NotebookLM page.")
             try:
                 self.page.wait_for_load_state("networkidle", timeout=10000)
             except PlaywrightError:
@@ -215,18 +237,23 @@ class NotebookLMAutomator:
         self.ensure_connected()
         return self._audio_manager.get_download_url(job_id)
 
-    def download_audio_file(self, job_id: str) -> Optional[Tuple[bytes, str, int]]:
+    def download_audio_file(
+        self,
+        job_id: str,
+        media_url: Optional[str] = None,
+    ) -> Optional[Tuple[bytes, str, int]]:
         """
         Download the audio file by clicking Download in the UI.
 
         Args:
             job_id: The job ID of the audio to download.
+            media_url: Optional direct media URL if already known.
 
         Returns:
             Tuple of (file_content, file_name, file_size) or None if failed.
         """
         self.ensure_connected()
-        return self._audio_manager.download_file(job_id)
+        return self._audio_manager.download_file(job_id, media_url=media_url)
 
     def clear_studio(self) -> Dict[str, Any]:
         """

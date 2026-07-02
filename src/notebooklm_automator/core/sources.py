@@ -64,18 +64,20 @@ class SourceManager:
         if not self.is_dialog_open():
             return
 
-        close_button = self.page.locator(
+        dialog = self.page.locator("mat-dialog-container").last
+        close_button = dialog.locator(
             "button:has(mat-icon:has-text('close'))"
         ).first
         if close_button.count() > 0 and close_button.is_visible():
-            close_button.click()
-            self.page.wait_for_timeout(200)
-            return
+            try:
+                close_button.click(timeout=5000)
+                self.page.wait_for_timeout(200)
+                return
+            except Exception:
+                logger.warning("Dialog close button click failed, trying Escape.")
 
-        close_icon = self.page.locator("mat-icon", has_text="close").first
-        if close_icon.count() > 0 and close_icon.is_visible():
-            close_icon.click()
-            self.page.wait_for_timeout(200)
+        self.page.keyboard.press("Escape")
+        self.page.wait_for_timeout(300)
 
     def add_url(self, source_type: str, url: str) -> None:
         """Add a URL or YouTube source."""

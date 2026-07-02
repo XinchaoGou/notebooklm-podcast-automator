@@ -1,0 +1,23 @@
+services:
+  notebooklm:
+    build: .
+    image: notebooklm-podcast-automator
+    container_name: notebooklm-podcast-automator
+    restart: unless-stopped
+    shm_size: "2gb"
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:6080:6080"
+    environment:
+      NOTEBOOKLM_URL: ${NOTEBOOKLM_URL}
+      NOTEBOOKLM_PROXY: ${NOTEBOOKLM_PROXY:-}
+      NOTEBOOKLM_CHROME_USER_DATA_DIR: /app/profile
+      NOTEBOOKLM_CHROME_PORT: "9222"
+      NOTEBOOKLM_CHROME_HOST: 127.0.0.1
+      NOTEBOOKLM_AUTO_LAUNCH_CHROME: "0"
+      NOTEBOOKLM_CHROME_EXTRA_ARGS: "--no-sandbox --disable-dev-shm-usage --window-size=1280,800 --disable-quic --enable-unsafe-swiftshader"
+      DOWNLOAD_DIR: /app/downloads
+      DISPLAY: ":99"
+    volumes:
+      - ${NOTEBOOKLM_PROFILE_DIR:-${HOME}/.notebooklm-profile}:/app/profile
+      - ${NOTEBOOKLM_DOWNLOAD_DIR:-${HOME}/Downloads}:/app/downloads

@@ -56,7 +56,6 @@ def upload_sources(
 
     results = [SourceResult(**r) for r in results_data]
     overall_success = all(r.success for r in results)
-    automator.page.close()
     return UploadResponse(overall_success=overall_success, results=results)
 
 
@@ -64,7 +63,6 @@ def upload_sources(
 def clear_sources(automator: NotebookLMAutomator = Depends(get_automator)):
     """Clear all sources from the notebook."""
     result = automator.clear_sources()
-    automator.page.close()
     return ClearSourcesResponse(
         success=result.get("success", False),
         count=result.get("count", 0),
@@ -84,7 +82,6 @@ def generate_audio(
             language=request.language,
             prompt=request.prompt,
         )
-        automator.page.close()
         return GenerateAudioResponse(job_id=job_id, status="started")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -101,8 +98,6 @@ def check_audio_status(
     download_url = None
     if status_data["status"] == "completed":
         download_url = automator.get_download_url(job_id)
-    else:
-        automator.page.close()
 
     return AudioStatusResponse(
         job_id=job_id,
@@ -125,7 +120,6 @@ def get_audio_download_url(
         )
 
     url = automator.get_download_url(job_id)
-    automator.page.close()
     if not url:
         raise HTTPException(
             status_code=500,
@@ -152,9 +146,7 @@ def download_audio_file(
             detail="Audio generation not completed or failed",
         )
 
-    # Download by clicking Download button in UI (uses browser's fast QUIC/HTTP3)
     result = automator.download_audio_file(job_id)
-    automator.page.close()
 
     if not result:
         raise HTTPException(
@@ -181,7 +173,6 @@ def download_audio_file(
 def clear_studio(automator: NotebookLMAutomator = Depends(get_automator)):
     """Delete all generated audio items."""
     result = automator.clear_studio()
-    automator.page.close()
     return ClearStudioResponse(
         success=result.get("success", False),
         count=result.get("count", 0),

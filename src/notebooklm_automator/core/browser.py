@@ -122,6 +122,10 @@ class ChromeManager:
             "--no-default-browser-check",
         ]
 
+        extra_args = os.getenv("NOTEBOOKLM_CHROME_EXTRA_ARGS", "").strip()
+        if extra_args:
+            launch_args.extend(extra_args.split())
+
         creationflags = 0
         if os.name == "nt":
             creationflags = subprocess.CREATE_NO_WINDOW

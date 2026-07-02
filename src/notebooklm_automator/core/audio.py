@@ -106,6 +106,11 @@ class AudioManager:
 
         return str(count)
 
+    def _download_dir(self) -> str:
+        import os
+
+        return os.environ.get("DOWNLOAD_DIR", "/app/downloads")
+
     def _reset_download_behavior(self):
         """Reset Chrome's download behavior to normal."""
         try:
@@ -117,9 +122,9 @@ class AudioManager:
         try:
             # Reset download behavior via CDP
             cdp = self.page.context.new_cdp_session(self.page)
-            cdp.send("Browser.setDownloadBehavior", {
+            cdp.send("Page.setDownloadBehavior", {
                 "behavior": "allow",
-                "downloadPath": "/tmp/shared-downloads"
+                "downloadPath": self._download_dir(),
             })
         except Exception:
             pass
@@ -156,8 +161,48 @@ class AudioManager:
 
         return {"status": "unknown"}
 
+    def _close_audio_player_if_open(self) -> None:
+        """Close the audio player overlay if it is open."""
+        try:
+            close_player_button = self.page.locator(
+                f"button[aria-label='{self._get_text('close_audio_player_button')}']"
+            )
+            if close_player_button.count() > 0 and close_player_button.first.is_visible():
+                close_player_button.first.click()
+                self.page.wait_for_timeout(300)
+        except Exception:
+            pass
+
+    def _wait_for_download_file(
+        self,
+        download_dir: str,
+        before_files: set,
+        timeout: int = 120,
+    ) -> Optional[str]:
+        """Poll the download directory until a new completed file appears."""
+        import os
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for name in os.listdir(download_dir):
+                if name in before_files or name.startswith("."):
+                    continue
+                if name.endswith(".crdownload"):
+                    continue
+                path = os.path.join(download_dir, name)
+                if not os.path.isfile(path):
+                    continue
+                size_a = os.path.getsize(path)
+                self.page.wait_for_timeout(500)
+                size_b = os.path.getsize(path)
+                if size_a == size_b and size_b > 0:
+                    return path
+            self.page.wait_for_timeout(500)
+        return None
+
     def get_download_url(self, job_id: str) -> Optional[str]:
         """Get the direct file URL for generated audio."""
+        self._close_audio_player_if_open()
         try:
             index = int(job_id) - 1
         except ValueError:
@@ -195,8 +240,12 @@ class AudioManager:
 
         def route_handler(route, request):
             try:
-                if captured_url["value"] is None and request.resource_type == "media":
-                    captured_url["value"] = request.url
+                url = request.url
+                if captured_url["value"] is None and (
+                    request.resource_type == "media"
+                    or "googleusercontent.com/notebooklm" in url
+                ):
+                    captured_url["value"] = url
                     route.abort("blockedbyclient")
                     return
             except Exception:
@@ -220,7 +269,7 @@ class AudioManager:
                 )
                 return None
 
-            timeout_seconds = 5
+            timeout_seconds = 30
             start_time = time.time()
             while (
                 captured_url["value"] is None
@@ -247,8 +296,59 @@ class AudioManager:
         except Exception:
             return None
 
-    def download_file(self, job_id: str) -> Optional[Tuple[bytes, str, int]]:
-        """Download audio by clicking download and waiting for file.
+    def _trigger_browser_download(self, media_url: str, file_name: str) -> Optional[str]:
+        """Trigger a Chrome download via an in-page anchor click."""
+        import os
+
+        download_dir = self._download_dir()
+        before_files = set(os.listdir(download_dir))
+        self._reset_download_behavior()
+
+        try:
+            self.page.evaluate(
+                """([url, name]) => {
+                    const anchor = document.createElement('a');
+                    anchor.href = url;
+                    anchor.download = name;
+                    anchor.rel = 'noopener';
+                    anchor.style.display = 'none';
+                    document.body.appendChild(anchor);
+                    anchor.click();
+                    anchor.remove();
+                }""",
+                [media_url, file_name],
+            )
+        except Exception as error:
+            logger.warning("Anchor download trigger failed: %s", error)
+            return None
+
+        return self._wait_for_download_file(download_dir, before_files, timeout=300)
+
+    def _fetch_media_in_browser(self, media_url: str) -> Optional[bytes]:
+        """Fetch media bytes using the logged-in browser session."""
+        try:
+            data = self.page.evaluate(
+                """async (url) => {
+                    const response = await fetch(url);
+                    if (!response.ok) {
+                        throw new Error(`HTTP ${response.status}`);
+                    }
+                    const buffer = await response.arrayBuffer();
+                    return Array.from(new Uint8Array(buffer));
+                }""",
+                media_url,
+            )
+            return bytes(data)
+        except Exception as error:
+            logger.warning("Browser fetch failed: %s", error)
+            return None
+
+    def download_file(
+        self,
+        job_id: str,
+        media_url: Optional[str] = None,
+    ) -> Optional[Tuple[bytes, str, int]]:
+        """Download audio and save it to DOWNLOAD_DIR on disk.
 
         Returns:
             Tuple of (file_content, file_name, file_size) or None if failed.
@@ -261,13 +361,77 @@ class AudioManager:
             logger.error("Invalid job_id: %s", job_id)
             return None
 
-        download_dir = os.environ.get("DOWNLOAD_DIR", "/tmp/shared-downloads")
+        download_dir = self._download_dir()
+        os.makedirs(download_dir, exist_ok=True)
 
-        # Get files BEFORE download
-        try:
-            files_before = set(os.listdir(download_dir))
-        except Exception:
-            files_before = set()
+        if not media_url:
+            media_url = self.get_download_url(job_id)
+        if media_url:
+            file_name = f"audio-{job_id}.m4a"
+            save_path = self._trigger_browser_download(media_url, file_name)
+            if save_path:
+                with open(save_path, "rb") as f:
+                    body = f.read()
+                logger.info(
+                    "Downloaded %d bytes via anchor click to %s",
+                    len(body),
+                    save_path,
+                )
+                return body, os.path.basename(save_path), len(body)
+
+            body = self._fetch_media_in_browser(media_url)
+            if body:
+                file_name = f"audio-{job_id}.m4a"
+                save_path = os.path.join(download_dir, file_name)
+                with open(save_path, "wb") as f:
+                    f.write(body)
+                logger.info(
+                    "Downloaded %d bytes via browser fetch to %s",
+                    len(body),
+                    save_path,
+                )
+                return body, file_name, len(body)
+
+            try:
+                response = self.page.context.request.get(
+                    media_url,
+                    timeout=180000,
+                )
+                if response.ok:
+                    file_name = f"audio-{job_id}.m4a"
+                    body = response.body()
+                    save_path = os.path.join(download_dir, file_name)
+                    with open(save_path, "wb") as f:
+                        f.write(body)
+                    logger.info(
+                        "Downloaded %d bytes from media URL to %s",
+                        len(body),
+                        save_path,
+                    )
+                    return body, file_name, len(body)
+                logger.error(
+                    "Media URL fetch failed: %s %s",
+                    response.status,
+                    media_url[:120],
+                )
+            except Exception as fetch_error:
+                logger.warning("Media URL fetch failed: %s", fetch_error)
+
+        ui_result = self._download_via_ui(job_id, index, download_dir)
+        if ui_result:
+            return ui_result
+
+        logger.error("All download strategies failed for job %s", job_id)
+        return None
+
+    def _download_via_ui(
+        self,
+        job_id: str,
+        index: int,
+        download_dir: str,
+    ) -> Optional[Tuple[bytes, str, int]]:
+        """Trigger Chrome download and wait for the file on disk."""
+        import os
 
         try:
             parent = self.page.locator("artifact-library")
@@ -297,7 +461,8 @@ class AudioManager:
 
             download_text = self._get_text("download_menu_item")
             download_menu = self.page.get_by_role(
-                "menuitem", name=download_text).first
+                "menuitem", name=download_text
+            ).first
 
             if not download_menu.is_visible():
                 logger.error("Download menu not found")
@@ -305,63 +470,41 @@ class AudioManager:
                 return None
 
             logger.info("Clicking Download...")
-            # Just click - don't use expect_download!
             self._reset_download_behavior()
-            download_menu.click()
+            before_files = set(os.listdir(download_dir))
 
-            # Wait for NEW file to appear in download folder
-            logger.info("Waiting for file in %s...", download_dir)
-            timeout = 120
-            start_time = time.time()
-            downloaded_file = None
-
-            while time.time() - start_time < timeout:
-                try:
-                    files_now = set(os.listdir(download_dir))
-                    new_files = files_now - files_before
-
-                    for f in new_files:
-                        if f.endswith(".crdownload") or f.startswith("."):
-                            continue
-                        filepath = os.path.join(download_dir, f)
-                        if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
-                            downloaded_file = filepath
-                            logger.info("Found new file: %s", f)
-                            break
-                except Exception as e:
-                    logger.debug("Error listing dir: %s", e)
-
-                if downloaded_file:
-                    time.sleep(1)  # Ensure write complete
-                    break
-                time.sleep(0.5)
-
-            if not downloaded_file:
-                logger.error("Download timed out. Files before: %s, Files now: %s",
-                             files_before, files_now if 'files_now' in dir() else 'unknown')
-                return None
-
-            # Read the file
-            with open(downloaded_file, "rb") as f:
-                body = f.read()
-                file_name = os.path.basename(downloaded_file)
-                file_size = os.path.getsize(downloaded_file)
-
-            logger.info("Downloaded %d bytes from %s",
-                        len(body), downloaded_file)
-
-            # Cleanup - delete only the file we downloaded
             try:
-                os.remove(downloaded_file)
-            except Exception:
-                pass
+                with self.page.expect_download(timeout=5000) as download_info:
+                    download_menu.click()
+                download = download_info.value
+                file_name = download.suggested_filename or f"audio-{job_id}.m4a"
+                save_path = os.path.join(download_dir, file_name)
+                download.save_as(save_path)
+            except Exception as download_error:
+                logger.warning(
+                    "Playwright download event missed: %s; polling %s",
+                    download_error,
+                    download_dir,
+                )
+                save_path = self._wait_for_download_file(
+                    download_dir, before_files
+                )
+                if not save_path:
+                    return None
+                file_name = os.path.basename(save_path)
 
+            with open(save_path, "rb") as f:
+                body = f.read()
+            file_size = len(body)
+            logger.info(
+                "Downloaded %d bytes via UI to %s",
+                file_size,
+                save_path,
+            )
             return body, file_name, file_size
 
         except Exception as e:
-            logger.error("Download failed: %s", e)
-            import traceback
-            traceback.print_exc()
+            logger.error("UI download failed: %s", e)
             return None
 
     def clear_studio(self) -> Dict[str, Any]:
